@@ -1,6 +1,8 @@
 ## Cloudflare 控制台手动上线清单
 
-本清单仅描述控制台操作，不要求负责人运行 Wrangler/CLI，也不要求在聊天、Issue、文件或截图中提供密钥。不同 Cloudflare 帐户的界面文案可能略有变化；以下按 Dashboard 常见导航路径和按钮顺序编写。**未完成每个检查点就停止，不要继续切流。**
+本清单描述负责人在 Cloudflare 控制台的操作；数据导出、CSV 预处理、预演导入属于 DBA/工程侧受控步骤，不是 Cloudflare 页面操作。无需负责人运行 Wrangler/CLI，也不要在聊天、Issue、文件或截图中提供密钥。不同账户的界面文案可能略有变化；以下按 Dashboard 常见导航路径和按钮顺序编写。**未完成每个检查点就停止，不要继续切流。**
+
+**发布顺序是硬性前置条件：**先由有仓库写权限人员发布本清单文档提交；确认远端可见后，再由有权限人员基于该提交生成一个经审核的 follow-up deployment commit，其中 `wrangler.jsonc` 的 D1 `database_id` 指向刚创建的目标数据库。真实 D1 ID 只写入受控代码配置，不贴在 Issue/聊天。禁止部署原始提交 `820fff7`，禁止只在 Cloudflare Dashboard 临时改 ID 来代替部署提交，否则 Git 配置与部署会漂移。清单提交因权限暂未发布时，先停止，不开始 Cloudflare Git 部署。
 
 ### A. 上线前由负责人确认
 
@@ -37,15 +39,24 @@
 3. `crawler.candidate` 在私有 schema，Table Editor 可能不提供所需完整导出。由有权限的 DBA 在 Supabase **SQL Editor** 使用只读角色执行 `SELECT` 导出/下载，字段按 `docs/cloudflare-d1-migration.md` 所列完整字段；若界面不能导出该 schema，停止并请 DBA 提供受控导出，不要创建公开表或更改 RLS。
 4. 对照源库记录四张表行数和几个抽样值。Supabase 控制台导出的 CSV 不能直接导入 D1，因为 D1 schema/NULL/时间格式不同。
 
-**需在受控本机预处理的部分（不是 Cloudflare 操作）：**
+**以下为 DBA/工程侧受控步骤（不是负责人在 Cloudflare 控制台操作）：**
 
-5. 从已审查分支取得 `scripts/convert-postgres-export-to-d1.py`；在仓库外的私有目录将 4 个 CSV 转为一个 D1 SQL 文件。脚本用法：`python3 scripts/convert-postgres-export-to-d1.py <CSV目录> <输出SQL文件>`。不要把 CSV、生成 SQL 或含数据备份提交到 Git。
-6. 检查生成的 SQL 文件头尾、表名和行数，确认目标 D1 是刚建的空库。导入语句是普通 INSERT，发生键冲突应停止排查，不要改成覆盖导入。
+5. DBA 使用已授权只读方式导出；工程侧在仓库外的私有工作目录预处理。四份 CSV 必须都有 header，且 header 字段与源表/转换器预期字段完整匹配：
+   - `navigation_category.csv`: `id,name,title,sort,del_flag,create_by,create_time`
+   - `web_navigation.csv`: `id,name,title,content,detail,url,image_url,thumbnail_url,website_data,collection_time,star_rating,tag_name,category_name`
+   - `submit.csv`: `id,created_at,name,url,email,is_feature,status`
+   - `crawler_candidate.csv`: `id,url,canonical_url,domain,source,source_item_id,source_url,status,attempt_count,next_retry_at,locked_at,worker_lease_hash,worker_lease_expires_at,title,description,detail,image_url,category_name,error_message,discovered_at,created_at,updated_at`
+
+   若 CSV 列缺失、多列、重排后转换器不接受、或源端控制台导出无法准确表示 NULL，立即停止并让 DBA 使用受控导出重新生成。约定 NULL token 为字面 `\\N`（psql `\\copy ... NULL '\\N'`）；导出后必须确认 SQL NULL 输出为该 token、空字符串仍为空字符串，而不是两者混淆。不要直接用 Table Editor 导出文件假定它符合该约定。
+
+6. 检查所有时间列 `created_at`、`create_time`、`collection_time`、`next_retry_at`、`locked_at`、`worker_lease_expires_at`、`discovered_at`、`updated_at` 为 UTC/可解析 ISO 8601 格式；在转换后确认无时区偏移或空值变更。工程侧从已审查分支取得 `scripts/convert-postgres-export-to-d1.py`，在仓库外私有目录转换：`python3 scripts/convert-postgres-export-to-d1.py <CSV目录> <输出SQL文件>`。不要把 CSV、生成 SQL 或含数据备份提交到 Git。
+
+7. DBA/工程侧先在**独立 staging D1** 导入转换文件，验证四份数据可完整解析；对每张表的抽样记录逐字段比较源 CSV 与 staging（包括 NULL 与空串、Unicode、单引号、多行 Markdown、时间精度/时区、ID 与关系字段），并比对每表行数。仅验证行数不够。确认普通 INSERT 冲突时会失败；不得改成覆盖导入或在有数据目标库上重试。预演失败则修正导出/转换并从空 staging 重做。
 
 **回到 Cloudflare 控制台导入：**
 
-7. 打开 **Storage & databases → D1 SQL database → getaitools → Import and Export → Import**（若当前 UI 显示 **Import data**）。选刚生成的 SQL 文件，仔细确认数据库名为 `getaitools`，点击 **Import/Execute** 并等待完成。
-8. 返回 **Console**，运行只读计数查询并与 Supabase 导出清单逐项核对：
+8. 只有 DBA/工程侧 staging 导入与逐字段抽样全部通过、负责人确认维护窗口和目标库为空后，才由负责人打开 **Storage & databases → D1 SQL database → getaitools → Import and Export → Import**（若当前 UI 显示 **Import data**）。选最终 SQL 文件，仔细确认数据库名为 `getaitools`，点击 **Import/Execute** 并等待完成。最终导入仅一次；失败即停，不在生产库重复导入。
+9. 返回 **Console**，运行只读计数查询并与 Supabase 导出清单逐项核对：
 
 ```sql
 SELECT 'navigation_category' AS name, COUNT(*) AS rows FROM navigation_category
@@ -54,17 +65,18 @@ UNION ALL SELECT 'submit', COUNT(*) FROM submit
 UNION ALL SELECT 'crawler_candidate', COUNT(*) FROM crawler_candidate;
 ```
 
-9. 抽查 Unicode、单引号、含多行 Markdown 的内容、NULL 图片和日期；与源库样本逐字段比对。**计数/内容不完全吻合则 No-Go，不切流。** 保留原 Supabase，不做删除或反向同步。
+10. DBA/工程侧与负责人共同完成逐字段抽样核对：Unicode、单引号、多行 Markdown、NULL 图片、所有时间列及 ID；再核对每表行数。**计数、NULL 语义、时间格式或任一字段不完全吻合则 No-Go，不部署切流。** 保留原 Supabase，不做删除或反向同步。
 
 ### E. Cloudflare：创建并部署 Worker
 
-本项目已包含 `wrangler.jsonc`、`open-next.config.ts` 和 `worker.ts`。先确认分支中 `wrangler.jsonc` 的 `database_id` 是刚创建的目标 D1 ID（不再是占位符），并已在评审后的部署提交中更新。不要在控制台临时改代码绕过评审。
+本项目已包含 `wrangler.jsonc`、`open-next.config.ts` 和 `worker.ts`。先确认清单提交已发布到远端；之后有权限人员生成、审核并发布 follow-up deployment commit，`wrangler.jsonc` 中 `database_id` 指向刚创建的目标 D1。Cloudflare Git integration 必须部署该 follow-up commit。**不得部署 `820fff7`（其 D1 ID 是占位符），不得仅在 Dashboard 临时修改 D1 ID，也不得把 ID 发到 Issue/聊天。**
 
 1. 左侧进入 **Workers & Pages → Create application → Workers → Connect to Git**（或 **Import a repository**）。
-2. 授权并选择 `geekymv/tap4-ai-webui`；选生产批准分支/提交（当前迁移分支 `agent/agent/6184794822e2`，提交 `820fff7`，如之后有新发布提交则选该批准提交）。Worker 名称填 `getaitools`。
-3. 在 **Build settings** 填：Build command `pnpm build:cloudflare`；Deploy command `pnpm exec wrangler deploy`；Build output 不要另填静态目录，项目由 `wrangler.jsonc` 和 OpenNext 管理。使用锁文件安装依赖（Cloudflare 检测 pnpm 时应使用 frozen lockfile）。如果界面无法使用仓库内 Wrangler 配置，停止并交由工程侧检查，不要改成 Pages 静态部署。
-4. 先不要绑定生产域名。点击 **Save and Deploy**，等待 Build/Deploy 成功；打开 `workers.dev` 预览 URL。
-5. 点 Worker **Settings → Bindings**，逐项检查：D1 binding 名 `DB` 指向 `getaitools`；R2 binding 名 `NEXT_INC_CACHE_R2_BUCKET` 指向 `getaitools-cache`；Assets binding 为 `ASSETS`。若采用 Wrangler 配置自动创建绑定，确认显示正确后不要重复创建。
+2. 点击授权并选择 `geekymv/tap4-ai-webui`；只选已批准的 follow-up deployment commit/分支，确认其远端可见且 D1 ID 正确。**不能选 `820fff7`。** Worker 名称填 `getaitools`。
+3. 在 **Build settings** 逐项设置：Root directory 为项目根目录；Install command `pnpm install --frozen-lockfile`；Build command `pnpm build:cloudflare`；Deploy command `pnpm exec wrangler deploy`。项目要求 Node.js `>=20`、pnpm `>=8`；在 Git integration 的 **Build configuration / Environment** 选择 Node 20 或更高，并使用 Corepack/受支持 pnpm 版本。不要填写 Pages 的静态 Build output directory。
+4. Cloudflare Git integration 是否读取仓库 `wrangler.jsonc`、能否识别 `main: worker.ts`、OpenNext 产物及 install/deploy 命令，依当前集成能力而定。首次 **Save and Deploy** 前确认 Build logs 明确使用正确仓库提交、安装锁定依赖并执行 Wrangler 配置；绑定必须与配置一致。若 UI 不提供 Install command、Node/pnpm 版本不能满足要求、忽略 `wrangler.jsonc`、找不到 Wrangler 配置/入口、或部署结果试图成为静态 Pages，立即取消/暂停部署，不要猜设置或改用 Pages 静态部署。改由有权限工程侧进行受控的 OpenNext 构建和 Wrangler Worker 部署，完成后再回控制台验证。
+5. 先不要绑定生产域名。点击 **Save and Deploy**，等待 Build/Deploy 成功；打开 `workers.dev` 预览 URL。
+6. 点 Worker **Settings → Bindings**，逐项检查：D1 binding 名 `DB` 指向 `getaitools`；R2 binding 名 `NEXT_INC_CACHE_R2_BUCKET` 指向 `getaitools-cache`；Assets binding 为 `ASSETS`。若采用 Wrangler 配置自动创建绑定，确认显示正确后不要重复创建。
 
 ### F. Variables 与 Secrets
 
@@ -104,10 +116,11 @@ UNION ALL SELECT 'crawler_candidate', COUNT(*) FROM crawler_candidate;
 满足预先定义触发条件时：
 
 1. 在 Cloudflare Worker **Settings → Triggers → Cron Triggers** 删除/暂停 `0 0 * * *`；暂停 Multica crawler 和新提交，避免新旧库继续分叉。
-2. 不删 Worker、D1、R2 或 Supabase。保留 Cloudflare **Logs**、部署版本和数据快照；D1 **Import and Export → Export** 先导出故障期间数据，供后续核对，不能直接回灌覆盖旧库。
-3. Worker **Settings → Domains & Routes** 移除/停用新 Custom Domain（若界面提示影响 DNS，先确认）；在 **Websites → <Zone> → DNS → Records** 恢复上线前保存的 Vercel DNS 记录/TTL/代理状态。若 DNS 在外部注册商，去该注册商控制台恢复原记录。
-4. 等 DNS/TLS 恢复并验证旧 Vercel 网站、关键页面和旧数据库读写；只有负责人确认后才恢复 Vercel Cron/提交写入。
-5. 切流后 Cloudflare D1 产生的新写入与 Supabase 不会自动同步。先核对并单独审批补偿/合并方案，禁止盲目丢弃或覆盖任一库。
+2. 在恢复 DNS/旧站前，先在 **Vercel 控制台**暂停旧 Project 的 Cron，并保持旧站提交/写入关闭；同时暂停 Multica crawler。确认新旧两侧均不再写入，避免双写和数据分叉。
+3. 不删 Worker、D1、R2 或 Supabase。保留 Cloudflare **Logs**、部署版本和数据快照；D1 **Import and Export → Export** 先导出故障期间数据，供后续核对，不能直接回灌覆盖旧库。
+4. Worker **Settings → Domains & Routes** 移除/停用新 Custom Domain（若界面提示影响 DNS，先确认）；在 **Websites → <Zone> → DNS → Records** 恢复上线前保存的 Vercel DNS 记录/TTL/代理状态。若 DNS 在外部注册商，去该注册商控制台恢复原记录。
+5. 等 DNS/TLS 恢复并验证旧 Vercel 网站和关键页面；保持旧 Cron/写入暂停，先确认旧站连接的是预期数据库、数据状态可接受，负责人批准后再单独恢复 Vercel Cron/提交写入。
+6. 切流后 Cloudflare D1 产生的新写入与 Supabase 不会自动同步。先核对并单独审批补偿/合并方案，禁止盲目丢弃或覆盖任一库。
 
 ### 最终放行
 
