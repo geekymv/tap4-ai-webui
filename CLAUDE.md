@@ -171,7 +171,7 @@ CONTACT_US_EMAIL="contact@email.com"
 
 ### Cloudflare deployment
 
-- Build with `pnpm build:cloudflare` and deploy with `pnpm deploy:cloudflare`
+- Build with `pnpm cf:build` and deploy with `pnpm cf:deploy`
 - D1 and R2 bindings plus the daily cron are configured in `wrangler.jsonc`
 - Follow `docs/cloudflare-d1-migration.md` before any production cutover
 
