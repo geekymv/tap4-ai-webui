@@ -18,7 +18,7 @@
     {
       "binding": "DB",
       "database_name": "getaitools",
-      "database_id": "REPLACE_WITH_PRODUCTION_D1_DATABASE_ID",
+      "database_id": "73497145-a01e-4b2c-a7fb-2e387666ade7",
       "migrations_dir": "migrations",
     },
   ],
